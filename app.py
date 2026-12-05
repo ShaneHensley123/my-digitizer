@@ -27,10 +27,10 @@ import math
 import numpy as np
 import pandas as pd
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 from streamlit_image_coordinates import streamlit_image_coordinates
 
-st.set_page_config(page_title="Plot Digitizer", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Plot Digitizer", layout="wide")
 
 # --------------------------------------------------------------------------
 # Constants
@@ -46,7 +46,13 @@ CALIB = {
     "X": ("X-axis point", "#0066ff"),
     "Y": ("Y-axis point", "#00aa00"),
 }
-MAX_VIEW_W, MAX_VIEW_H = 1000, 800  # size of the clickable picture in pixels
+# Size of the clickable picture in pixels.  The picture is always sent exactly
+# MAX_VIEW_W wide (padded if the image is tall) and the browser shrinks it to
+# the column width, so it is never stretched up in the browser.
+MAX_VIEW_W, MAX_VIEW_H = 1000, 800
+VIEW_BG = "#f0f2f6"  # padding colour beside tall images
+# Defaults for the typed calibration values (restored when a new image loads)
+CAL_DEFAULTS = {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0, "xlog": False, "ylog": False}
 ZOOM_LEVELS = [1, 1.5, 2, 3, 4, 6, 8, 12]
 MODES = ["Calibrate axes", "Digitize points", "Pan (click to re-centre zoom)"]
 
@@ -57,10 +63,27 @@ ss = st.session_state
 # Session-state helpers
 # --------------------------------------------------------------------------
 def new_dataset():
-    """Create a dataset with a unique id, default name and the next colour."""
-    i = ss.ds_counter
+    """Create a dataset with a unique id, default name and the next colour.
+
+    Ids are never reused during a session (even across images), so widgets
+    keyed by dataset id can't carry state over to an unrelated dataset.
+    """
+    uid = ss.next_uid
+    ss.next_uid += 1
+    i = ss.ds_counter  # per-image count, used for the default name and colour
     ss.ds_counter += 1
-    return {"id": i, "name": f"Dataset {i + 1}", "color": PALETTE[i % len(PALETTE)], "points": []}
+    return {"id": uid, "name": f"Dataset {i + 1}", "color": PALETTE[i % len(PALETTE)], "points": []}
+
+
+def set_active(ds_id):
+    """Make a dataset active from code (not from the selectbox).
+
+    The active dataset lives in ss.active_id, not in a widget.  Bumping
+    sel_ver gives the selectbox a fresh key so it shows the new choice.
+    """
+    ss.active_id = ds_id
+    ss.sel_ver += 1
+    ss.confirm_delete = None
 
 
 def reset_digitizing_state():
@@ -69,8 +92,31 @@ def reset_digitizing_state():
     ss.ds_counter = 0
     ss.datasets = [new_dataset()]
     ss.editor_ver = 0
-    set_pending(active_id=ss.datasets[0]["id"], mode=MODES[0], calib_target="O",
-                zoom=1, pan_x=50, pan_y=50)
+    set_active(ss.datasets[0]["id"])
+    set_pending(mode=MODES[0], calib_target="O", zoom=1, pan_x=50, pan_y=50, **CAL_DEFAULTS)
+
+
+def dataset_labels(datasets):
+    """id -> label for the selectbox.  Labels must be unique because the
+    selectbox identifies the chosen option by its label text."""
+    labels, used = {}, set()
+    for i, ds in enumerate(datasets):
+        lab = ds["name"].strip() or "(unnamed)"
+        while lab in used:
+            lab = f"{lab} ({i + 1})"
+        used.add(lab)
+        labels[ds["id"]] = lab
+    return labels
+
+
+def delete_dataset(ds_id):
+    """Remove a dataset and select its neighbour (the previous one if any)."""
+    idx = [d["id"] for d in ss.datasets].index(ds_id)
+    ss.datasets.pop(idx)
+    if not ss.datasets:
+        ss.datasets.append(new_dataset())
+    set_active(ss.datasets[max(0, idx - 1)]["id"])
+    points_changed()
 
 
 def set_pending(**kwargs):
@@ -179,7 +225,16 @@ def _font(size):
 # Calibration maths
 # --------------------------------------------------------------------------
 def build_calibration():
+    """Calibration from the current session state (see make_calibration)."""
+    return make_calibration(ss.calib, ss.x0, ss.x1, ss.y0, ss.y1, ss.xlog, ss.ylog)
+
+
+def make_calibration(c, x0, x1, y0, y1, xlog, ylog):
     """Return (calibration dict, None) or (None, reason it is not ready).
+
+    c holds the clicked pixels {"O": (px, py), "X": ..., "Y": ...} (or None);
+    x0, y0 are the data values at the origin, x1 at the X-axis point and y1 at
+    the Y-axis point.
 
     With origin O, x-axis point X and y-axis point Y (pixels), any pixel P is
     written as  P = O + a*(X-O) + b*(Y-O).  Then
@@ -188,14 +243,12 @@ def build_calibration():
     for (a, b) uses the 2x2 matrix [X-O, Y-O], which automatically accounts for
     image rotation (and even shear).
     """
-    c = ss.calib
     missing = [CALIB[k][0] for k in "OXY" if c[k] is None]
     if missing:
         return None, "Still to place: " + ", ".join(missing) + "."
-    x0, x1, y0, y1 = ss.x0, ss.x1, ss.y0, ss.y1
-    if ss.xlog and (x0 <= 0 or x1 <= 0):
+    if xlog and (x0 <= 0 or x1 <= 0):
         return None, "Log x-axis values must be > 0."
-    if ss.ylog and (y0 <= 0 or y1 <= 0):
+    if ylog and (y0 <= 0 or y1 <= 0):
         return None, "Log y-axis values must be > 0."
     if x0 == x1:
         return None, "Origin x-value and X-axis point value must differ."
@@ -209,9 +262,9 @@ def build_calibration():
     f = np.log10
     return {
         "O": O, "M": M, "Minv": np.linalg.inv(M),
-        "xlog": ss.xlog, "ylog": ss.ylog,
-        "xa": f(x0) if ss.xlog else x0, "xb": f(x1) if ss.xlog else x1,
-        "ya": f(y0) if ss.ylog else y0, "yb": f(y1) if ss.ylog else y1,
+        "xlog": xlog, "ylog": ylog,
+        "xa": f(x0) if xlog else x0, "xb": f(x1) if xlog else x1,
+        "ya": f(y0) if ylog else y0, "yb": f(y1) if ylog else y1,
     }, None
 
 
@@ -297,7 +350,16 @@ def render_view(img, box, scale, cal):
             x, y = tv(p)
             if -r <= x <= out_w + r and -r <= y <= out_h + r:
                 d.ellipse([x - r, y - r, x + r, y + r], fill=ds["color"], outline="white", width=1)
-    return view
+
+    # Centre the view on a canvas exactly MAX_VIEW_W wide.  The browser then
+    # scales the whole canvas to the column width, so the on-screen size of
+    # the image doesn't depend on its shape and it is only ever shrunk.
+    off_x = (MAX_VIEW_W - out_w) // 2
+    if off_x > 0:
+        canvas = Image.new("RGB", (MAX_VIEW_W, out_h), VIEW_BG)
+        canvas.paste(view, (off_x, 0))
+        view = canvas
+    return view, max(off_x, 0)
 
 
 def handle_click(px, py, img):
@@ -327,11 +389,11 @@ def fmt(v, sig):
     return f"{v:.{sig}g}"
 
 
-def build_csv_rows(cal, sig):
+def build_csv_rows(cal, datasets, xlabel, ylabel, sig):
     """Rows: [dataset names], [axis labels], then x, y values side by side."""
-    xl, yl = ss.xlabel or "x", ss.ylabel or "y"
+    xl, yl = xlabel or "x", ylabel or "y"
     names, labels, cols = [], [], []
-    for ds in ss.datasets:
+    for ds in datasets:
         names += [ds["name"], ""]
         labels += [xl, yl]
         cols.append(px_to_data(cal, ds["points"]) if ds["points"] else np.empty((0, 2)))
@@ -355,18 +417,22 @@ def rows_to_csv(rows):
 # APP
 # ==========================================================================
 ss.setdefault("ds_counter", 0)
+ss.setdefault("next_uid", 0)
+ss.setdefault("sel_ver", 0)
+ss.setdefault("confirm_delete", None)
 if "datasets" not in ss:
     reset_digitizing_state()
 ss.setdefault("img_hash", None)
 ss.setdefault("last_click", None)
 apply_pending()
 
-st.title("📈 Plot Digitizer")
-st.caption("Extract numbers from a picture of a graph: upload → calibrate the axes → click the data → download CSV.")
+st.title("Plot Digitizer")
+st.caption("Extract numeric data from an image of a graph. Upload the image, calibrate the axes, "
+           "click the data points, then download a CSV.")
 
 # ---------------- Sidebar: image, axes, calibration ----------------
 with st.sidebar:
-    st.header("1 · Image")
+    st.header("Image")
     up = st.file_uploader(
         "Upload a graph image",
         type=["png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp", "webp"],
@@ -375,21 +441,31 @@ with st.sidebar:
                              disabled=up is not None)
     data = up.getvalue() if up is not None else (make_sample_image() if use_sample else None)
 
-    st.header("2 · Axes")
+    # A different image -> start fresh, including the typed calibration values.
+    # This must run before the calibration widgets below are drawn.
+    if data is not None:
+        h = hashlib.md5(data).hexdigest()
+        if h != ss.img_hash:
+            ss.img_hash = h
+            reset_digitizing_state()
+            apply_pending()
+
+    st.header("Axes")
     st.text_input("X-axis label", value="x", key="xlabel")
     st.text_input("Y-axis label", value="y", key="ylabel")
     c1, c2 = st.columns(2)
     c1.checkbox("Log x-axis", key="xlog")
     c2.checkbox("Log y-axis", key="ylog")
 
-    st.header("3 · Calibration values")
+    st.header("Calibration values")
     st.caption("Data values at the three reference points you click on the image. "
                "The origin is where the axes cross; it need not be (0, 0).")
     c1, c2 = st.columns(2)
-    c1.number_input("Origin x", value=0.0, key="x0", format="%g")
-    c2.number_input("Origin y", value=0.0, key="y0", format="%g")
-    c1.number_input("X-axis point x", value=1.0, key="x1", format="%g")
-    c2.number_input("Y-axis point y", value=1.0, key="y1", format="%g")
+    # Values come from session state (CAL_DEFAULTS), so no value= here.
+    c1.number_input("Origin x", key="x0", format="%g")
+    c2.number_input("Origin y", key="y0", format="%g")
+    c1.number_input("X-axis point x", key="x1", format="%g")
+    c2.number_input("Y-axis point y", key="y1", format="%g")
     if st.button("Reset calibration points", width="stretch"):
         ss.calib = {"O": None, "X": None, "Y": None}
         set_pending(calib_target="O", mode=MODES[0])
@@ -400,29 +476,33 @@ with st.sidebar:
     sig = st.slider("Significant figures in CSV", 3, 12, 6)
 
 if data is None:
-    st.info("⬅️ Upload an image of a graph in the sidebar (or tick **Use built-in sample graph**) to begin.")
+    st.info("Upload an image of a graph in the sidebar, or tick \"Use built-in sample graph\", to begin.")
     with st.expander("How it works", expanded=True):
         st.markdown(
             """
-1. **Upload** a PNG, JPG, GIF, TIFF, BMP or WEBP image (colour or greyscale).
-2. **Calibrate** – in *Calibrate axes* mode click the **origin** (where the axes cross),
-   then a point far along the **x-axis**, then a point far up the **y-axis**.
-   Enter the data values of those points in the sidebar. Tick *Log* for logarithmic axes.
+1. Upload a PNG, JPG, GIF, TIFF, BMP or WEBP image (colour or greyscale).
+2. Calibrate. In *Calibrate axes* mode, click the origin (where the axes cross),
+   then a point far along the x-axis, then a point far up the y-axis.
+   Enter the data values of those points in the sidebar, and tick *Log* for logarithmic axes.
    Rotated scans are fine: the calibration follows the clicked axes, not the image edges.
-3. **Digitize** – switch to *Digitize points* and click on the curve. Add more datasets
-   with **➕ New dataset**; each gets its own colour and name.
-4. Use **zoom** + *Pan* mode for precise clicks, edit values directly in the table,
-   and **download the CSV**.
+3. Digitize. Switch to *Digitize points* and click on the curve. Use *New* to add
+   another dataset; each one gets its own colour and name.
+4. Use zoom and *Pan* mode for precise clicks, edit values directly in the table,
+   and download the CSV.
 """
         )
     st.stop()
 
-h = hashlib.md5(data).hexdigest()
-if h != ss.img_hash:  # new image -> start fresh
-    ss.img_hash = h
-    reset_digitizing_state()
-    apply_pending()
-img = load_image(data)
+try:
+    img = load_image(data)
+except Image.DecompressionBombError:
+    st.error("This image is too large to process. Please upload a smaller image "
+             "(a screenshot or an export under about 90 megapixels).")
+    st.stop()
+except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError):
+    st.error("This file could not be read as an image. Please upload a valid "
+             "PNG, JPG, GIF, TIFF, BMP or WEBP image.")
+    st.stop()
 cal, cal_msg = build_calibration()
 
 left_col, right_col = st.columns([3, 2], gap="large")
@@ -433,54 +513,72 @@ with right_col:
     if ss.mode == MODES[0]:
         st.radio("Next click places", list(CALIB), key="calib_target", horizontal=True,
                  format_func=lambda k: CALIB[k][0])
-        placed = ", ".join(f"{CALIB[k][0]} ✅" if ss.calib[k] else f"{CALIB[k][0]} ⬜" for k in "OXY")
-        st.caption(placed)
+        placed = [CALIB[k][0] for k in "OXY" if ss.calib[k]]
+        st.caption("Placed: " + (", ".join(placed) if placed else "none yet"))
     if cal is None:
-        st.warning("Calibration incomplete – " + cal_msg)
+        st.warning("Calibration incomplete. " + cal_msg)
     else:
-        st.success("Axes calibrated ✔")
+        st.caption("Axes calibrated.")
 
     st.subheader("Datasets")
-    ids = [ds["id"] for ds in ss.datasets]
-    names = {ds["id"]: ds["name"] for ds in ss.datasets}
-    st.selectbox("Active dataset (new clicks go here)", ids, key="active_id",
-                 format_func=lambda i: names.get(i, "?"))
     ds = active_dataset()
+    labels = dataset_labels(ss.datasets)
+    ids = list(labels)
+    # The selectbox only reports the user's choice; ss.active_id is the source
+    # of truth.  Its key changes (sel_ver) whenever code changes the selection
+    # or a name, so a stale label held by the browser can never reset it.
+    picked = st.selectbox("Active dataset (new clicks go here)", ids, index=ids.index(ds["id"]),
+                          format_func=labels.get, key=f"active_ds_{ss.sel_ver}")
+    if picked in labels and picked != ds["id"]:
+        ss.active_id = picked
+        ss.confirm_delete = None
+        ds = active_dataset()
     new_name = st.text_input("Dataset name", value=ds["name"], key=f"ds_name_{ds['id']}")
     if new_name != ds["name"]:
         ds["name"] = new_name
-        st.rerun()  # refresh the selectbox label
-    st.markdown(f"Colour: <span style='color:{ds['color']};font-size:1.4em'>●</span> "
-                f"&nbsp; {len(ds['points'])} point(s)", unsafe_allow_html=True)
+        ss.sel_ver += 1  # rebuild the selectbox with the new label, same id selected
+        st.rerun()
+    n_pts = len(ds["points"])
+    st.markdown(f"Marker colour <span style='color:{ds['color']};font-size:1.3em'>&#9679;</span>"
+                f", {n_pts} point{'s' if n_pts != 1 else ''}", unsafe_allow_html=True)
 
-    b1, b2, b3, b4 = st.columns(4)
-    if b1.button("↶ Undo", help="Remove the last point of the active dataset", width="stretch",
+    b1, b2 = st.columns(2)
+    if b1.button("Undo", help="Remove the last point of the active dataset", width="stretch",
                  disabled=not ds["points"]):
         ds["points"].pop()
         points_changed()
         st.rerun()
-    if b2.button("🧹 Clear", help="Remove all points of the active dataset", width="stretch",
+    if b2.button("Clear", help="Remove all points of the active dataset", width="stretch",
                  disabled=not ds["points"]):
         ds["points"].clear()
         points_changed()
         st.rerun()
-    if b3.button("➕ New", help="Start a new dataset", width="stretch"):
+    b3, b4 = st.columns(2)
+    if b3.button("New", help="Start a new dataset", width="stretch"):
         nd = new_dataset()
         ss.datasets.append(nd)
-        set_pending(active_id=nd["id"], mode=MODES[1] if cal else ss.mode)
+        set_active(nd["id"])
+        set_pending(mode=MODES[1] if cal else ss.mode)
         points_changed()
         st.rerun()
-    if b4.button("🗑 Delete", help="Delete the active dataset", width="stretch"):
-        idx = ids.index(ds["id"])
-        ss.datasets.pop(idx)
-        if not ss.datasets:
-            ss.datasets.append(new_dataset())
-        set_pending(active_id=ss.datasets[max(0, idx - 1)]["id"])
-        points_changed()
+    if b4.button("Delete", help="Delete the active dataset", width="stretch"):
+        if ds["points"]:
+            ss.confirm_delete = ds["id"]  # ask first; see below
+        else:
+            delete_dataset(ds["id"])  # nothing to lose
         st.rerun()
+    if ss.confirm_delete == ds["id"]:
+        st.warning(f"Delete \"{ds['name']}\" and its {n_pts} point{'s' if n_pts != 1 else ''}?")
+        c1, c2 = st.columns(2)
+        if c1.button("Delete", key="confirm_delete_btn", type="primary", width="stretch"):
+            delete_dataset(ds["id"])
+            st.rerun()
+        if c2.button("Cancel", key="cancel_delete_btn", width="stretch"):
+            ss.confirm_delete = None
+            st.rerun()
 
     # Editable table for the active dataset -> edits move the marks on the image
-    st.subheader("Points (editable)")
+    st.subheader("Points")
     if cal is None:
         st.caption("Calibrate the axes to see and edit data values.")
     else:
@@ -493,8 +591,9 @@ with right_col:
             hide_index=True,
             width="stretch",
             column_config={
-                "x": st.column_config.NumberColumn(ss.xlabel or "x", required=True),
-                "y": st.column_config.NumberColumn(ss.ylabel or "y", required=True),
+                # Display rounding only (same as the CSV); stored values keep full precision.
+                "x": st.column_config.NumberColumn(ss.xlabel or "x", required=True, format=f"%.{sig}g"),
+                "y": st.column_config.NumberColumn(ss.ylabel or "y", required=True, format=f"%.{sig}g"),
             },
         )
         e = edited[["x", "y"]].to_numpy(dtype=float) if len(edited) else np.empty((0, 2))
@@ -508,40 +607,46 @@ with right_col:
                 ds["points"] = data_to_px(cal, e).tolist()
                 points_changed()
                 st.rerun()
-        st.caption("Edit a cell to move a point, use the row checkbox + 🗑 to delete, "
+        st.caption("Edit a cell to move a point, select rows and press Delete to remove them, "
                    "or add a row to type in a point.")
 
 # ---------------- Left column: zoom controls + clickable image ----------------
 with left_col:
-    z1, z2, z3, z4 = st.columns([2, 2, 2, 1])
-    z1.select_slider("Zoom", ZOOM_LEVELS, key="zoom", format_func=lambda z: f"{z}×")
-    z2.slider("Pan ↔ (%)", 0.0, 100.0, key="pan_x", step=0.5, disabled=ss.zoom == 1)
-    z3.slider("Pan ↕ (%)", 0.0, 100.0, key="pan_y", step=0.5, disabled=ss.zoom == 1)
-    z4.write("")
-    if z4.button("Reset", help="Reset zoom"):
+    z1, z2 = st.columns([3, 1], vertical_alignment="bottom")
+    z1.select_slider("Zoom", ZOOM_LEVELS, key="zoom", format_func=lambda z: f"{z}x")
+    if z2.button("Reset", help="Reset zoom and pan", width="stretch"):
         set_pending(zoom=1, pan_x=50, pan_y=50)
         st.rerun()
+    p1, p2 = st.columns(2)
+    p1.slider("Horizontal pan (%)", 0.0, 100.0, key="pan_x", step=0.5, disabled=ss.zoom == 1)
+    p2.slider("Vertical pan (%)", 0.0, 100.0, key="pan_y", step=0.5, disabled=ss.zoom == 1)
 
     box, scale = view_window(img)
-    view = render_view(img, box, scale, cal)
+    view, off_x = render_view(img, box, scale, cal)
     hint = {
         MODES[0]: f"Click to place the **{CALIB[ss.calib_target][0]}**.",
         MODES[1]: (f"Click to add points to **{ds['name']}**." if cal
-                   else "⚠️ Calibrate the axes first – clicks are ignored until then."),
-        MODES[2]: "Click to centre the zoom window there (choose a zoom > 1×).",
+                   else "Calibrate the axes first. Clicks are ignored until then."),
+        MODES[2]: "Click to centre the zoom window there (choose a zoom above 1x).",
     }[ss.mode]
     st.markdown(hint)
-    click = streamlit_image_coordinates(view, key="canvas", width="content", cursor="crosshair")
+    # "always" = fill the column width (width:100%).  The view is MAX_VIEW_W
+    # pixels wide, so on normal screens the browser only shrinks it.
+    click = streamlit_image_coordinates(view, key="canvas", use_column_width="always",
+                                        cursor="crosshair")
 
     # Each click arrives once with a unique timestamp; ignore stale repeats.
     if click and click.get("unix_time") != ss.last_click:
         ss.last_click = click.get("unix_time")
         if ss.mode != MODES[1] or cal is not None:
+            # Displayed pixels -> view pixels (via the displayed size the
+            # component reports) -> original-image pixels.
             left, top, cw, ch = box
-            px = left + click["x"] / click["width"] * cw
-            py = top + click["y"] / click["height"] * ch
-            handle_click(px, py, img)
-            st.rerun()
+            vx = click["x"] * view.width / click["width"] - off_x
+            vy = click["y"] * view.height / click["height"]
+            if 0 <= vx <= cw * scale and 0 <= vy <= ch * scale:  # ignore clicks on the padding
+                handle_click(left + vx / scale, top + vy / scale, img)
+                st.rerun()
 
 # ---------------- Combined CSV preview + download ----------------
 st.divider()
@@ -549,16 +654,16 @@ st.subheader("CSV preview (all datasets)")
 if cal is None:
     st.caption("Available once the axes are calibrated.")
 else:
-    rows = build_csv_rows(cal, sig)
-    # Unique column headers "Dataset · label" for display (CSV keeps the exact 2-row header)
+    rows = build_csv_rows(cal, ss.datasets, ss.xlabel, ss.ylabel, sig)
+    # Unique column headers "Dataset: label" for display (CSV keeps the exact 2-row header)
     seen, headers = {}, []
     for i, lab in enumerate(rows[1]):
-        base = f"{rows[0][i - i % 2]} · {lab}"
+        base = f"{rows[0][i - i % 2]}: {lab}"
         seen[base] = seen.get(base, 0) + 1
         headers.append(base if seen[base] == 1 else f"{base} ({seen[base]})")
     st.dataframe(pd.DataFrame(rows[2:], columns=headers), hide_index=True, width="stretch")
     st.download_button(
-        "⬇️ Download CSV",
+        "Download CSV",
         rows_to_csv(rows),
         file_name="digitized_data.csv",
         mime="text/csv",
